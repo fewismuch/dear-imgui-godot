@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use godot::classes::{
-    DirAccess, DisplayServer, FileAccess, INode, Input, InputEvent, Node, Texture2D,
+    DirAccess, DisplayServer, FileAccess, INode, Input, InputEvent, Node, Texture2D, Viewport,
 };
 use godot::prelude::*;
 
@@ -45,7 +45,10 @@ const SCALE_MAX: f32 = 4.0;
 
 /// Set the global UI scale. Clamped to a sane range and picked up on the next frame.
 pub(crate) fn set_desired_scale(scale: f32) {
-    DESIRED_SCALE.store(scale.clamp(SCALE_MIN, SCALE_MAX).to_bits(), Ordering::Relaxed);
+    DESIRED_SCALE.store(
+        scale.clamp(SCALE_MIN, SCALE_MAX).to_bits(),
+        Ordering::Relaxed,
+    );
 }
 
 /// Return the global UI scale.
@@ -148,12 +151,22 @@ fn delete_ini() {
 
 fn new_context() -> Context {
     let mut ctx = Context::create();
-    ctx.io_mut().config_flags.insert(ConfigFlags::DOCKING_ENABLE);
+    ctx.io_mut()
+        .config_flags
+        .insert(ConfigFlags::DOCKING_ENABLE);
     ctx.io_mut()
         .backend_flags
         .insert(BackendFlags::RENDERER_HAS_VTX_OFFSET);
     ctx.set_ini_filename(Option::<std::path::PathBuf>::None);
     ctx
+}
+
+fn font_atlas_scale(ui_scale: f32, viewport: &Viewport) -> f32 {
+    // This is the transform the RenderingServer applies to the ImGui canvas.
+    // Use at least the UI scale and keep the existing upper bound on atlas scale.
+    let canvas_scale = viewport.get_final_transform().scale();
+    let density = canvas_scale.x.abs().max(canvas_scale.y.abs()).max(1.0);
+    (ui_scale * density).min(SCALE_MAX)
 }
 
 #[derive(GodotClass)]
@@ -167,10 +180,10 @@ pub struct ImGuiController {
     /// The unscaled (1:1) style. The live style is derived from it each frame by
     /// scaling sizes absolutely, so repeated scaling cannot drift or reach zero.
     base_style: Option<Style>,
-    /// The scale the font atlas is baked at; other scales stretch it until settled.
+    /// The scale used to bake the current atlas, including the viewport transform.
     baked_scale: f32,
-    /// The scale seen last frame, used to detect when the slider has settled.
-    settle_scale: f32,
+    /// The requested atlas scale on the previous frame, used to detect when it settles.
+    settle_atlas_scale: f32,
     font_tex_id: usize,
 }
 
@@ -185,7 +198,7 @@ impl INode for ImGuiController {
             passive: false,
             base_style: None,
             baked_scale: 1.0,
-            settle_scale: 1.0,
+            settle_atlas_scale: 1.0,
             font_tex_id: 0,
         }
     }
@@ -199,12 +212,11 @@ impl INode for ImGuiController {
             return;
         }
 
-        let vp_rid = self
+        let viewport = self
             .base()
             .get_viewport()
-            .expect("ImGuiController needs a viewport")
-            .get_viewport_rid();
-        self.renderer.init(vp_rid);
+            .expect("ImGuiController needs a viewport");
+        self.renderer.init(viewport.get_viewport_rid());
 
         let mut ctx = new_context();
         let saved_scale = load_ini().and_then(|text| {
@@ -225,9 +237,10 @@ impl INode for ImGuiController {
             })
             .clamp(SCALE_MIN, SCALE_MAX);
         self.base_style = Some(*ctx.style());
-        self.font_tex_id = fonts::build_font_atlas(&mut ctx, &mut self.textures, scale, 0);
-        self.baked_scale = scale;
-        self.settle_scale = scale;
+        let atlas_scale = font_atlas_scale(scale, &viewport);
+        self.font_tex_id = fonts::build_font_atlas(&mut ctx, &mut self.textures, atlas_scale, 0);
+        self.baked_scale = atlas_scale;
+        self.settle_atlas_scale = atlas_scale;
         set_desired_scale(scale);
         self.ctx = Some(ctx);
 
@@ -254,31 +267,20 @@ impl INode for ImGuiController {
 
         // Handle a reset request between frames: delete the saved file and rebuild
         // the context so every window falls back to its default layout immediately
-        if RESET_REQUESTED.swap(false, Ordering::Relaxed) {
+        let reset = RESET_REQUESTED.swap(false, Ordering::Relaxed);
+        if reset {
             delete_ini();
             self.ctx = None;
-            let mut ctx = new_context();
+            let ctx = new_context();
             self.base_style = Some(*ctx.style());
-            self.font_tex_id = fonts::build_font_atlas(
-                &mut ctx,
-                &mut self.textures,
-                self.baked_scale,
-                self.font_tex_id,
-            );
             self.ctx = Some(ctx);
-        }
-
-        // Rebuild the atlas when fonts were queued since the last frame, so custom
-        // fonts are baked in before this frame's layout runs.
-        if fonts::take_dirty() {
-            let ctx = self.ctx.as_mut().unwrap();
-            self.font_tex_id =
-                fonts::build_font_atlas(ctx, &mut self.textures, self.baked_scale, self.font_tex_id);
         }
 
         self.renderer.sync_layer(desired_render_layer());
 
+        let viewport = self.base().get_viewport().expect("viewport");
         let scale = applied_scale();
+        let atlas_scale = font_atlas_scale(scale, &viewport);
         let ctx = self.ctx.as_mut().unwrap();
 
         // Scale the style from the 1:1 base every frame (sizes absolute, colors kept),
@@ -291,18 +293,25 @@ impl INode for ImGuiController {
             *ctx.style_mut() = styled;
         }
 
-        // Stretch the baked atlas for an immediate preview, then rebake for crispness
-        // once the scale settles, at most once per pause rather than every frame.
-        ctx.io_mut().font_global_scale = scale / self.baked_scale;
-        if scale == self.settle_scale && (scale - self.baked_scale).abs() > 0.001 {
-            self.font_tex_id =
-                fonts::build_font_atlas(ctx, &mut self.textures, scale, self.font_tex_id);
-            ctx.io_mut().font_global_scale = 1.0;
-            self.baked_scale = scale;
+        // Reuse the atlas while a window resize or UI scale change is in progress.
+        // Queued fonts and context resets still need an atlas before layout runs.
+        let scale_settled = atlas_scale == self.settle_atlas_scale
+            && (atlas_scale - self.baked_scale).abs() > 0.001;
+        let fonts_changed = fonts::take_dirty();
+        if reset || fonts_changed || scale_settled {
+            if scale_settled {
+                self.baked_scale = atlas_scale;
+            }
+            self.font_tex_id = fonts::build_font_atlas(
+                ctx,
+                &mut self.textures,
+                self.baked_scale,
+                self.font_tex_id,
+            );
         }
-        self.settle_scale = scale;
+        self.settle_atlas_scale = atlas_scale;
+        ctx.io_mut().font_global_scale = scale / self.baked_scale;
 
-        let viewport = self.base().get_viewport().expect("viewport");
         let size = viewport.get_visible_rect().size;
         let mouse = viewport.get_mouse_position();
 
